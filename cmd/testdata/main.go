@@ -3,19 +3,23 @@ package main
 import (
 	"encoding/base64"
 	"fmt"
+	"log"
 
 	"go-mw.de/pkg/cryptonic"
 )
 
 func main() {
-	t := []string{"pkbdf2", "argon2i", "argon2id"}
+	t := []string{cryptonic.KDFPBKDF2, cryptonic.KDFArgon2i, cryptonic.KDFArgon2id}
 
-	//	decode := base64.RawStdEncoding.DecodeString
 	encode := base64.RawStdEncoding.EncodeToString
 	salt := "IFKaEo/lCHkwdGaa+KUpJg"
 	pass := "bH/Kj/wXOd3wpLxSjwDVbw"
 	fmt.Println("pass", pass, "salt", salt)
 	for _, v := range t {
-		fmt.Println(v, encode(cryptonic.DeriveKey(v, pass, salt)))
+		key, err := cryptonic.DeriveKey(v, pass, salt)
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(v, encode(key))
 	}
 }
