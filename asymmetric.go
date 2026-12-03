@@ -8,251 +8,266 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
-	"strings"
 )
 
-const (
-	// SHA256
-	AsymmetricHashSumSize = 32
-)
+// Anonymous public-key encryption.
 
-// Authenticated Public-Key Encryption
-
-// Currently not implemented
-func AsymmetricSeal(plaintext []byte, pk *rsa.PublicKey, sk *rsa.PrivateKey) []byte {
-	//pkr := *pk
-	//pkrsa := pkr.(rsa.PublicKey)
+// AsymmetricEncrypt encrypts plaintext for the owner of pk (RSA-OAEP, SHA-256).
+// The plaintext is limited to the key size minus padding, so use it for small
+// values such as symmetric keys.
+func AsymmetricEncrypt(plaintext []byte, pk *rsa.PublicKey) ([]byte, error) {
 	return RSAEncrypt(pk, plaintext)
 }
 
-// Currently not implemented
-func AsymmetricOpen(chipertext []byte, sk *rsa.PrivateKey, pk *rsa.PublicKey) []byte {
-	//skr := *pk
-	//skrsa := skr.(rsa.PrivateKey)
-	return RSADencrypt(sk, chipertext)
+// AsymmetricDecrypt reverses [AsymmetricEncrypt].
+func AsymmetricDecrypt(ciphertext []byte, sk *rsa.PrivateKey) ([]byte, error) {
+	return RSADecrypt(sk, ciphertext)
 }
 
-// Anonymous Public-Key Encryption
-func AsymmetricEncrypt(plaintext []byte, pk *rsa.PublicKey) []byte {
-	//pkr := *pk
-	//pkrsa := pkr.(rsa.PublicKey)
-	return RSAEncrypt(pk, plaintext)
+// AsymmetricSign signs message (RSA-PSS over its SHA-256 hash) and returns the
+// signature.
+func AsymmetricSign(message []byte, sk *rsa.PrivateKey) ([]byte, error) {
+	_, sig, err := RSASign(sk, message)
+	return sig, err
 }
 
-func AsymmetricDecrypt(chipertext []byte, sk *rsa.PrivateKey) []byte {
-	//skr := *pk
-	//skrsa := skr.(rsa.PrivateKey)
-	return RSADencrypt(sk, chipertext)
-}
-
-// AsymmetricSign return a byte stream with hashsum and signature concat
-func AsymmetricSign(message []byte, sk *rsa.PrivateKey) []byte {
-	msg := []byte(message)
-	hsum, sig := RSASign(sk, msg)
-	if len(hsum) != AsymmetricHashSumSize {
-		panic("Hashsum Length does not match AsymmetricHashSumSize")
-	}
-	sig2, out := sliceForAppend(hsum, len(sig))
-	copy(out, sig)
-	ret := make([]byte, len(sig)+AsymmetricHashSumSize)
-	copy(ret, sig2)
-	return ret
-}
-
-func AsymmetricSignWithHash(message []byte, sk *rsa.PrivateKey) ([]byte, []byte) {
-	msg := []byte(message)
-	hsum, sig := RSASign(sk, msg)
-	if len(hsum) != AsymmetricHashSumSize {
-		panic("Hashsum Length does not match AsymmetricHashSumSize")
-	}
-	return sig, hsum
-}
-
+// AsymmetricVerify reports whether signature is a valid [AsymmetricSign]
+// signature of message made with the key belonging to pk.
 func AsymmetricVerify(message []byte, pk *rsa.PublicKey, signature []byte) bool {
-	hsum := signature[:AsymmetricHashSumSize]
-	sig := signature[AsymmetricHashSumSize:]
-	return RSAVerify(pk, hsum, sig)
-}
-
-func AsymmetricVerifyWithHash(message []byte, pk *rsa.PublicKey, signature, hash []byte) bool {
-	hsum := hash
-	sig := signature
-	return RSAVerify(pk, hsum, sig)
+	sum := sha256.Sum256(message)
+	return RSAVerify(pk, sum[:], signature)
 }
 
 // # RSA
 
+// RSAEncryptedPrivateKey is the on-disk form of a passphrase protected RSA
+// private key.
 type RSAEncryptedPrivateKey struct {
-	Chiper     string
+	Cipher     string
 	KDF        string
 	Salt       string
 	Privatekey []byte
 }
 
-// ### RSA En-/Decription
-func RSAEncrypt(key *rsa.PublicKey, msg []byte) []byte {
-	data, err := rsa.EncryptOAEP(
-		sha256.New(),
-		rand.Reader,
-		key,
-		msg,
-		nil)
-	check(err)
-	return data
+// UnmarshalJSON also reads files written with the old misspelled "Chiper" field.
+func (k *RSAEncryptedPrivateKey) UnmarshalJSON(b []byte) error {
+	type plain RSAEncryptedPrivateKey
+	aux := struct {
+		*plain
+		Chiper string
+	}{plain: (*plain)(k)}
+	if err := json.Unmarshal(b, &aux); err != nil {
+		return err
+	}
+	if k.Cipher == "" {
+		k.Cipher = aux.Chiper
+	}
+	return nil
 }
 
-func RSADencrypt(key *rsa.PrivateKey, msg []byte) []byte {
-	// Use key Method()
-	// data, err := key.Decrypt(nil, text, &rsa.OAEPOptions{Hash: crypto.SHA256})
-	// Use package Level Function()
-	data, err := rsa.DecryptOAEP(
-		sha256.New(),
-		rand.Reader,
-		key,
-		msg,
-		nil)
-	check(err)
-	return data
+// ### RSA En-/Decryption
+
+// RSAEncrypt encrypts msg with RSA-OAEP (SHA-256).
+func RSAEncrypt(key *rsa.PublicKey, msg []byte) ([]byte, error) {
+	if key == nil {
+		return nil, errors.New("rsa: nil public key")
+	}
+	return rsa.EncryptOAEP(sha256.New(), rand.Reader, key, msg, nil)
+}
+
+// RSADecrypt decrypts an [RSAEncrypt] ciphertext.
+func RSADecrypt(key *rsa.PrivateKey, msg []byte) ([]byte, error) {
+	if key == nil {
+		return nil, errors.New("rsa: nil private key")
+	}
+	return rsa.DecryptOAEP(sha256.New(), rand.Reader, key, msg, nil)
 }
 
 // ### RSA Sign and Verify
-func RSASign(key *rsa.PrivateKey, msg []byte) (msgHashSum, sig []byte) {
-	// Before signing, we need to hash our message
-	// The hash is what we actually sign
-	msgHash := sha256.New()
-	_, err := msgHash.Write(msg)
-	check(err)
 
-	msgHashSum = msgHash.Sum(nil)
-
-	// In order to generate the signature, we provide a random number generator,
-	// our private key, the hashing algorithm that we used, and the hash sum
-	// of our message
-	sig, err = rsa.SignPSS(rand.Reader, key, crypto.SHA256, msgHashSum, nil)
-	check(err)
-	return msgHashSum, sig
+// RSASign hashes msg with SHA-256 and signs the hash with RSA-PSS. It returns
+// the hash sum and the signature.
+func RSASign(key *rsa.PrivateKey, msg []byte) (msgHashSum, sig []byte, err error) {
+	if key == nil {
+		return nil, nil, errors.New("rsa: nil private key")
+	}
+	sum := sha256.Sum256(msg)
+	sig, err = rsa.SignPSS(rand.Reader, key, crypto.SHA256, sum[:], nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sum[:], sig, nil
 }
 
+// RSAVerify checks an RSA-PSS signature against an already computed SHA-256
+// hash sum. To verify a message use [AsymmetricVerify], which hashes it first.
 func RSAVerify(key *rsa.PublicKey, msgHashSum, sig []byte) bool {
-
-	// To verify the signature, we provide the public key, the hashing algorithm
-	// the hash sum of our message and the signature we generated previously
-	// there is an optional "options" parameter which can omit for now
-	err := rsa.VerifyPSS(key, crypto.SHA256, msgHashSum, sig, nil)
-	if err != nil {
+	if key == nil {
 		return false
 	}
-	// If we don't get any error from the `VerifyPSS` method, that means our
-	// signature is valid
-	return true
-
+	return rsa.VerifyPSS(key, crypto.SHA256, msgHashSum, sig, nil) == nil
 }
 
-// ### RSA Keyhandling
+// ### RSA Key handling
 
-func RSAGenKeyPair(keySize int) (*rsa.PrivateKey, *rsa.PublicKey) {
-	// The GenerateKey method takes in a reader that returns random bits, and
-	// the number of bits
+// RSAGenKeyPair generates a new RSA key pair of keySize bits.
+func RSAGenKeyPair(keySize int) (*rsa.PrivateKey, *rsa.PublicKey, error) {
 	priv, err := rsa.GenerateKey(rand.Reader, keySize)
-	check(err)
-	pub := &priv.PublicKey
-	return priv, pub
-}
-
-// #ISSUE if you your privkey is encrypted and you regen pub key with option uncrypted this leads to an empty pubkey
-// Won't fix cause no data loose and you can simply regen pub key anyway.
-func RSARenGenPubKey(filebasename string, passphrase string) {
-	fPrivName := strings.Join([]string{filebasename, "json"}, ".")
-	fPubName := strings.Join([]string{filebasename, "pub", "json"}, ".")
-
-	priv := RSAReadEncryptedPrivateKey(fPrivName, passphrase)
-	pub := priv.PublicKey
-	err := RSAWriteKey(fPubName, pub)
-	check(err)
-}
-
-func RSAWriteKeyPair(filebasename string, priv *rsa.PrivateKey, pub *rsa.PublicKey, passphrase string) {
-	fPrivName := strings.Join([]string{filebasename, "json"}, ".")
-	fPubName := strings.Join([]string{filebasename, "pub", "json"}, ".")
-
-	// dump  keys to file
-	err := RSAWriteKey(fPubName, pub)
-	check(err)
-	err = RSAWriteEncryptedPricvateKey(fPrivName, passphrase, priv)
-	check(err)
-
-}
-
-func RSAWriteEncryptedPricvateKey(fn string, p string, v interface{}) error {
-	ptRSAKey, err := json.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("private Key could not be converted to json: %v", err)
+		return nil, nil, err
+	}
+	return priv, &priv.PublicKey, nil
+}
+
+// Key files: <base>.json holds the encrypted private key, <base>.pub.json the
+// public key.
+func keyFileNames(filebasename string) (priv, pub string) {
+	return filebasename + ".json", filebasename + ".pub.json"
+}
+
+// RSARegenPubKey rewrites <base>.pub.json from the private key in <base>.json.
+func RSARegenPubKey(filebasename string, passphrase string) error {
+	fPriv, fPub := keyFileNames(filebasename)
+	priv, err := RSAReadEncryptedPrivateKey(fPriv, passphrase)
+	if err != nil {
+		return err
+	}
+	return RSAWritePublicKey(fPub, &priv.PublicKey)
+}
+
+// RSAWriteKeyPair writes <base>.pub.json and the passphrase protected
+// <base>.json.
+func RSAWriteKeyPair(filebasename string, priv *rsa.PrivateKey, pub *rsa.PublicKey, passphrase string) error {
+	fPriv, fPub := keyFileNames(filebasename)
+	if err := RSAWritePublicKey(fPub, pub); err != nil {
+		return err
+	}
+	return RSAWriteEncryptedPrivateKey(fPriv, passphrase, priv)
+}
+
+// RSAWriteEncryptedPrivateKey encrypts priv with a key derived from
+// passphrase (Argon2id, [DefaultCipher]) and writes it to fn with mode 0600.
+func RSAWriteEncryptedPrivateKey(fn, passphrase string, priv *rsa.PrivateKey) error {
+	pt, err := json.Marshal(priv)
+	if err != nil {
+		return fmt.Errorf("encoding private key: %w", err)
 	}
 	salt := Salt(16)
-	key := DeriveKey(KDFTYPE, p, salt)
-	ctRSAKey := Encrypt(CHIPERTYPE, key, ptRSAKey)
-
-	return RSAWriteKey(fn, RSAEncryptedPrivateKey{
-		Chiper:     CHIPERTYPE,
-		KDF:        KDFTYPE,
-		Privatekey: ctRSAKey,
+	key, err := DeriveKey(KDFArgon2id, passphrase, salt)
+	if err != nil {
+		return err
+	}
+	ct, err := Encrypt(DefaultCipher, key, pt)
+	if err != nil {
+		return err
+	}
+	return writeJSONFile(fn, 0o600, RSAEncryptedPrivateKey{
+		Cipher:     DefaultCipher,
+		KDF:        KDFArgon2id,
 		Salt:       salt,
+		Privatekey: ct,
 	})
-
 }
 
-func RSAWriteKey(fn string, v interface{}) error {
-	f, err := os.Create(fn)
-	check(err)
-	defer f.Close()
+// RSAWritePublicKey writes pub to fn as JSON.
+func RSAWritePublicKey(fn string, pub *rsa.PublicKey) error {
+	return writeJSONFile(fn, 0o644, pub)
+}
+
+func writeJSONFile(fn string, perm os.FileMode, v any) (err error) {
+	f, err := os.OpenFile(fn, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+	}()
 	enc := json.NewEncoder(f)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
 }
 
-func RSAReadKeyPair(filebasename string, passphrase string) (sk *rsa.PrivateKey, pk *rsa.PublicKey) {
-	fPrivName := strings.Join([]string{filebasename, "json"}, ".")
-	fPubName := strings.Join([]string{filebasename, "pub", "json"}, ".")
-	// load  keys from file
-	pk = RSAReadPublicKey(fPubName)
-	sk = RSAReadEncryptedPrivateKey(fPrivName, passphrase)
-	return sk, pk
+// RSAReadKeyPair reads <base>.pub.json and the encrypted <base>.json.
+func RSAReadKeyPair(filebasename string, passphrase string) (sk *rsa.PrivateKey, pk *rsa.PublicKey, err error) {
+	fPriv, fPub := keyFileNames(filebasename)
+	pk, err = RSAReadPublicKey(fPub)
+	if err != nil {
+		return nil, nil, err
+	}
+	sk, err = RSAReadEncryptedPrivateKey(fPriv, passphrase)
+	if err != nil {
+		return nil, nil, err
+	}
+	return sk, pk, nil
 }
 
-func RSAReadEncryptedPrivateKey(fn, p string) *rsa.PrivateKey {
-	fkey, err := os.Open(fn)
-	check(err)
-	defer fkey.Close()
-	dec := json.NewDecoder(fkey)
-	ctRSAKey := &RSAEncryptedPrivateKey{}
-	dec.Decode(ctRSAKey)
-	key := DeriveKey(ctRSAKey.KDF, p, ctRSAKey.Salt)
-	ptRSAKey := Decrypt(ctRSAKey.Chiper, key, ctRSAKey.Privatekey)
-
+// RSAReadEncryptedPrivateKey reads and decrypts a private key file. A wrong
+// passphrase is reported as an error.
+func RSAReadEncryptedPrivateKey(fn, passphrase string) (*rsa.PrivateKey, error) {
+	var enc RSAEncryptedPrivateKey
+	if err := readJSONFile(fn, &enc); err != nil {
+		return nil, err
+	}
+	key, err := DeriveKey(enc.KDF, passphrase, enc.Salt)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", fn, err)
+	}
+	pt, err := Decrypt(enc.Cipher, key, enc.Privatekey)
+	if err != nil {
+		return nil, fmt.Errorf("%s: wrong passphrase or damaged file: %w", fn, err)
+	}
 	priv := &rsa.PrivateKey{}
-	err = json.Unmarshal(ptRSAKey, priv)
-	check(err)
-	return priv
+	if err := json.Unmarshal(pt, priv); err != nil {
+		return nil, fmt.Errorf("%s: decoding private key: %w", fn, err)
+	}
+	return checkPrivateKey(fn, priv)
 }
 
-func RSAReadPrivateKey(fn string) *rsa.PrivateKey {
-	fkey, err := os.Open(fn)
-	check(err)
-	defer fkey.Close()
-	dec := json.NewDecoder(fkey)
-	key := &rsa.PrivateKey{}
-	dec.Decode(key)
-	return key
+// RSAReadPrivateKey reads an unencrypted private key file.
+func RSAReadPrivateKey(fn string) (*rsa.PrivateKey, error) {
+	priv := &rsa.PrivateKey{}
+	if err := readJSONFile(fn, priv); err != nil {
+		return nil, err
+	}
+	return checkPrivateKey(fn, priv)
 }
 
-func RSAReadPublicKey(fn string) *rsa.PublicKey {
-	fkey, err := os.Open(fn)
-	check(err)
-	defer fkey.Close()
-	dec := json.NewDecoder(fkey)
+// RSAReadPublicKey reads a public key file.
+func RSAReadPublicKey(fn string) (*rsa.PublicKey, error) {
 	key := &rsa.PublicKey{}
-	dec.Decode(key)
-	return key
+	if err := readJSONFile(fn, key); err != nil {
+		return nil, err
+	}
+	if key.N == nil || key.E == 0 {
+		return nil, fmt.Errorf("%s: not a public key", fn)
+	}
+	return key, nil
+}
+
+func checkPrivateKey(fn string, priv *rsa.PrivateKey) (*rsa.PrivateKey, error) {
+	if priv.N == nil || priv.D == nil || len(priv.Primes) < 2 {
+		return nil, fmt.Errorf("%s: not a private key", fn)
+	}
+	if err := priv.Validate(); err != nil {
+		return nil, fmt.Errorf("%s: invalid private key: %w", fn, err)
+	}
+	priv.Precompute()
+	return priv, nil
+}
+
+func readJSONFile(fn string, v any) error {
+	f, err := os.Open(fn)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := json.NewDecoder(f).Decode(v); err != nil {
+		return fmt.Errorf("%s: %w", fn, err)
+	}
+	return nil
 }
